@@ -1,6 +1,7 @@
-// SkipBox v1.0.2 — production release. Auto-skips YouTube ads and mutes
+// SkipBox v1.0.3 — production release. Auto-skips YouTube ads and mutes
 // the TV while ads play. Mute design (Tom, Nov 30): per-TV mute on the
-// status page, on by default; mute when an ad starts, restore the
+// status page, OFF by default since v1.0.3 (Tom, Dec 6: muting is not
+// worth the trouble); mute when an ad starts, restore the
 // previous volume when it ends; never re-mute after the user unmutes by
 // hand; unmute on disconnect. Revised Dec 1 (Tom): mute ALL ads until the
 // regular show is back — the mute window is the whole ad break, so it
@@ -72,13 +73,21 @@
 // reports an ad break again, the box mutes on ANY buffering, including
 // a show loading, then unmutes when the show plays, then mutes again
 // on the next buffer. Fix: hasBreak is now persisted in NVS (key
-// "hasbrk", a "\n"-joined list of TV names, same pattern as "nomute").
+// "hasbrk", a "\n"-joined list of TV names, same pattern as "muteyes").
 // A TV that once reported a break stays a known Chromecast across
 // reboots, so the box only mutes it on a real breakStatus, never on
 // buffering alone. The buffering mute rule itself is unchanged — it
 // already keys off hasBreak, so persisting the flag is the whole fix.
 // Note: on the first v1.0.2 boot the list is empty, so a Chromecast
 // is learned again on its first ad break after the flash.
+// v1.0.3 (Dec 6): mute is OFF by default (Tom: the muting feature is
+// not worth the trouble — false mutes, unmute timing). The per-TV
+// mute toggle stays, but it is opt-in now: a TV mutes only if it is
+// in the new NVS "muteyes" list. The old "nomute" list is no longer
+// read (it stays in NVS harmlessly); on the first v1.0.3 boot the
+// "muteyes" list is empty, so ALL TVs start with mute OFF, including
+// the Guest, which was ON. Skipping is untouched — the box still
+// skips ads; it just no longer mutes the audio unless a TV is opted in.
 // ---------------------------------------------------------------
 // Phase 1 rev 4's proven watch engine, plus the setup flow Tom
 // approved Nov 30, 2026:
@@ -159,7 +168,7 @@ const unsigned long MDNS_RESYNC_MS     = 300000; // re-scan for receivers
 
 // Firmware version — must match the header line 1 and the status-page
 // <h1>. Stored in NVS ("fwver") so a version change is logged on boot.
-const char* FW_VERSION = "v1.0.2";
+const char* FW_VERSION = "v1.0.3";
 const unsigned long SUMMARY_MS         = 60000; // skip-counter summary
 const unsigned long CONNECT_TIMEOUT_MS = 2500;
 const unsigned long READ_TIMEOUT_MS    = 2500;
@@ -199,7 +208,7 @@ struct Receiver {
   String curBreakClip = ""; // breakClipId the TV last reported ("" = none) — logged on mute (v1.0.1)
   unsigned long muteHoldUntilMs = 0; // Vizio: unmute only after this time (bridges ads in a pod)
   unsigned long noAdSinceMs = 0; // when the ad was last seen over (0 = an ad is running)
-  bool muteOn = true;       // per-TV mute toggle (v0.8.8) — persisted in NVS "nomute" list
+  bool muteOn = false;      // per-TV mute toggle (v0.8.8) — persisted in NVS "muteyes" list, OFF by default (v1.0.3)
   bool staleApplied = false; // the stale-state reset already ran for this quiet episode — guards the whole reset, not just its log line (v0.8.9)
 };
 
@@ -222,9 +231,9 @@ const bool VERBOSE = false;
 Preferences prefs;
 String savedSsid = "";   // WiFi the box joins (empty = never set up)
 String skippedStr = "";  // "\n"-joined friendly names the user unticked
-String noMuteStr = "";   // "\n"-joined friendly names with mute OFF (v0.8.8 —
-// per-TV mute; a name NOT in the list has mute ON by default). The old
-// global NVS key "mute" is no longer read; it stays in NVS harmlessly.
+String muteYesStr = "";  // "\n"-joined friendly names with mute ON (v1.0.3 —
+// per-TV mute; a name NOT in the list has mute OFF by default). The old
+// NVS key "nomute" is no longer read; it stays in NVS harmlessly.
 String hasBrkStr = "";   // "\n"-joined friendly names that have ever
 // reported breakStatus (real Chromecasts, v1.0.2). A name in this list
 // keeps hasBreak=true across reboots, so the box never again treats a
@@ -313,22 +322,22 @@ int pickedCount() {
   return n;
 }
 
-// ---------- persisted per-TV mute (v0.8.8) ----------
+// ---------- persisted per-TV mute (v0.8.8, default OFF since v1.0.3) ----------
 // Same "\n"-joined list pattern as the unticked list above: a name in
-// noMuteStr has mute OFF; anything not in the list has mute ON.
-bool isNoMute(const String& name) {
-  if (noMuteStr.length() == 0) return false;
-  String hay = "\n" + noMuteStr + "\n";
+// muteYesStr has mute ON; anything not in the list has mute OFF.
+bool isMuteYes(const String& name) {
+  if (muteYesStr.length() == 0) return false;
+  String hay = "\n" + muteYesStr + "\n";
   return hay.indexOf("\n" + name + "\n") >= 0;
 }
 
-// Add or remove one name from the no-mute list and save it.
-void setNoMute(const String& name, bool noMute) {
+// Add or remove one name from the mute-yes list and save it.
+void setMuteYes(const String& name, bool muteYes) {
   String out;
   int start = 0;
-  while (start <= (int)noMuteStr.length()) {
-    int nl = noMuteStr.indexOf('\n', start);
-    String line = (nl < 0) ? noMuteStr.substring(start) : noMuteStr.substring(start, nl);
+  while (start <= (int)muteYesStr.length()) {
+    int nl = muteYesStr.indexOf('\n', start);
+    String line = (nl < 0) ? muteYesStr.substring(start) : muteYesStr.substring(start, nl);
     if (line.length() > 0 && line != name) {
       if (out.length() > 0) out += "\n";
       out += line;
@@ -336,16 +345,16 @@ void setNoMute(const String& name, bool noMute) {
     if (nl < 0) break;
     start = nl + 1;
   }
-  if (noMute) {
+  if (muteYes) {
     if (out.length() > 0) out += "\n";
     out += name;
   }
-  noMuteStr = out;
-  prefs.putString("nomute", noMuteStr);
+  muteYesStr = out;
+  prefs.putString("muteyes", muteYesStr);
 }
 
 // ---------- persisted known-Chromecast list (v1.0.2) ----------
-// Same "\n"-joined list pattern as noMuteStr: a name in hasBrkStr has
+// Same "\n"-joined list pattern as muteYesStr: a name in hasBrkStr has
 // reported breakStatus before (a real Chromecast). Anything not in the
 // list has never reported a break in this box's memory — most likely a
 // Vizio, so the buffering heuristic applies to it.
@@ -1086,7 +1095,7 @@ void mdnsRescan() {
     r.name = disp;
     r.ip = ip;
     r.picked = !isSkipped(disp);
-    r.muteOn = !isNoMute(disp);  // v0.8.8: per-TV mute, on by default
+    r.muteOn = isMuteYes(disp);  // v0.8.8: per-TV mute, OFF by default (v1.0.3)
     r.hasBreak = isHasBreak(disp);  // v1.0.2: a known Chromecast stays one across reboots
     Serial.print("[SkipBox] Found receiver: ");
     Serial.print(disp);
@@ -1109,7 +1118,7 @@ String agoStr(unsigned long ms) {
 }
 
 void handleRoot() {
-  String html = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10"><title>SkipBox</title><style>body{font-family:sans-serif;margin:16px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}pre{background:#f4f4f4;padding:10px;overflow:auto;font-size:13px}</style></head><body><h1>SkipBox v1.0.2</h1>)HTML";
+  String html = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10"><title>SkipBox</title><style>body{font-family:sans-serif;margin:16px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}pre{background:#f4f4f4;padding:10px;overflow:auto;font-size:13px}</style></head><body><h1>SkipBox v1.0.3</h1>)HTML";
   html += "<p>WiFi: " + htmlEsc(savedSsid) + " | Uptime " + uptimeStr(millis()) + " | Free heap " + String(ESP.getFreeHeap()) + " bytes | Box IP " + WiFi.localIP().toString() + "</p>";
   html += "<h2>Receivers</h2>";
   if (receiverCount == 0) {
@@ -1203,7 +1212,7 @@ void handlePick() {
 
 // POST /mutetv — flip one TV's mute-during-ads toggle (instant-save,
 // like the picker). Turning it off unmutes that TV if the box muted it
-// for an ad. Each TV's setting is persisted in NVS ("nomute" list).
+// for an ad. Each TV's setting is persisted in NVS ("muteyes" list).
 void handleMuteTv() {
   String name = server.arg("name");
   bool on = server.hasArg("on");
@@ -1211,7 +1220,7 @@ void handleMuteTv() {
     if (receivers[i].name != name) continue;
     Receiver& r = receivers[i];
     r.muteOn = on;
-    setNoMute(name, !on);
+    setMuteYes(name, on);
     if (!on) {
       if (r.mutedByBox) {
         r.mutedByBox = false;
@@ -1456,7 +1465,7 @@ void setup() {
   Serial.println("[SkipBox] Phase 2 — setup flow (WiFi-only) + watch engine");
   prefs.begin("skipbox", false);
   skippedStr = prefs.getString("skipped", "");
-  noMuteStr = prefs.getString("nomute", "");  // v0.8.8: per-TV mute (replaces global "mute")
+  muteYesStr = prefs.getString("muteyes", "");  // v1.0.3: per-TV mute, OFF by default (replaces "nomute")
   hasBrkStr = prefs.getString("hasbrk", "");  // v1.0.2: known Chromecasts (reported breakStatus before)
   savedSsid = prefs.getString("ssid", "");
 
