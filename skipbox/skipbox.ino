@@ -1,4 +1,4 @@
-// SkipBox v1.0 — production release. Auto-skips YouTube ads and mutes
+// SkipBox v1.0.1 — production release. Auto-skips YouTube ads and mutes
 // the TV while ads play. Mute design (Tom, Nov 30): per-TV mute on the
 // status page, on by default; mute when an ad starts, restore the
 // previous volume when it ends; never re-mute after the user unmutes by
@@ -45,6 +45,24 @@
 // still on by default per TV. Version is v1.0 (header, FW_VERSION, and
 // the status-page <h1> all agree). The phase2/ and phase3/ folders stay
 // as history; this v1.0/ folder is the production line.
+// v1.0.1 (Dec 6): the Guest stayed muted after "Ad ended — volume
+// restored" was logged (Tom, Dec 6, 6:28 PM — a new show started, the
+// box muted it, and it stayed muted until he unmuted it with the
+// remote). Two causes. (1) unmuteAd() ignored whether its message
+// actually sent — unlike muteAd(), which only claims success when the
+// send works — so a failed unmute still cleared mutedByBox and logged
+// "volume restored", and the box never retried. Now unmuteAd() returns
+// true only when the send works; a failed send keeps mutedByBox set and
+// logs "Unmute send FAILED — will retry.", and updateMute() only clears
+// the ad state on a successful unmute, so the next poll retries at once.
+// The reconnect-restore path (unmute on drop) gets the same check.
+// (2) The mute itself was a false positive — the log said "Ad started"
+// but it was a show. The box mutes on the TV's breakStatus clip, so the
+// mute log now names the clip it saw ("Ad started — muted (was 1.00,
+// clip <id>)", or "(no break clip)" when there is none), so the next
+// false mute can be traced to the exact clip the TV reported. The
+// toggle-off and untick unmute paths are unchanged (user-initiated,
+// best-effort sends, user present to verify).
 // ---------------------------------------------------------------
 // Phase 1 rev 4's proven watch engine, plus the setup flow Tom
 // approved Nov 30, 2026:
@@ -125,7 +143,7 @@ const unsigned long MDNS_RESYNC_MS     = 300000; // re-scan for receivers
 
 // Firmware version — must match the header line 1 and the status-page
 // <h1>. Stored in NVS ("fwver") so a version change is logged on boot.
-const char* FW_VERSION = "v1.0";
+const char* FW_VERSION = "v1.0.1";
 const unsigned long SUMMARY_MS         = 60000; // skip-counter summary
 const unsigned long CONNECT_TIMEOUT_MS = 2500;
 const unsigned long READ_TIMEOUT_MS    = 2500;
@@ -162,6 +180,7 @@ struct Receiver {
   bool userUnmuted = false; // user unmuted by hand during this ad — don't re-mute
   bool inBreak = false;    // a breakStatus ad break is active (real Chromecast)
   bool hasBreak = false;    // this TV has ever reported breakStatus (real Chromecast)
+  String curBreakClip = ""; // breakClipId the TV last reported ("" = none) — logged on mute (v1.0.1)
   unsigned long muteHoldUntilMs = 0; // Vizio: unmute only after this time (bridges ads in a pod)
   unsigned long noAdSinceMs = 0; // when the ad was last seen over (0 = an ad is running)
   bool muteOn = true;       // per-TV mute toggle (v0.8.8) — persisted in NVS "nomute" list
@@ -412,24 +431,39 @@ void muteAd(Receiver& r) {
   r.savedLevel = r.curLevel;
   if (sendCastTo(r, RECEIVER_ID, NS_RECEIVER, muteJson(nextId()))) {
     r.mutedByBox = true;
+    // (v1.0.1) Log the break clip the TV reported, so a false "ad"
+    // (the box muting a show) can be traced to the exact clip.
+    String clipNote = r.curBreakClip.length() > 0
+        ? (" clip " + r.curBreakClip) : " (no break clip)";
     logPrefix(r);
     Serial.print("Ad started — muted (was ");
     Serial.print(r.savedLevel, 2);
+    Serial.print(clipNote);
     Serial.println(").");
-    weblogR(r, "Ad started — muted (was " + String(r.savedLevel, 2) + ").");
+    weblogR(r, "Ad started — muted (was " + String(r.savedLevel, 2) + clipNote + ").");
   }
 }
 
 // Restore the saved volume when the ad ends (or the toggle goes off).
-void unmuteAd(Receiver& r) {
-  if (!r.mutedByBox) return;
+// Returns true only when the unmute actually reached the TV. A failed
+// send leaves mutedByBox set, so the next poll retries instead of
+// believing the log and leaving the TV muted (v1.0.1 bug, Dec 6 — the
+// Guest stayed muted after "volume restored" was logged).
+bool unmuteAd(Receiver& r) {
+  if (!r.mutedByBox) return true;
+  if (!sendCastTo(r, RECEIVER_ID, NS_RECEIVER, unmuteJson(nextId()))) {
+    logPrefix(r);
+    Serial.println("Unmute send FAILED — will retry.");
+    weblogR(r, "Unmute send FAILED — will retry.");
+    return false;
+  }
   r.mutedByBox = false;
-  sendCastTo(r, RECEIVER_ID, NS_RECEIVER, unmuteJson(nextId()));
   logPrefix(r);
   Serial.print("Ad ended — volume restored to ");
   Serial.print(r.savedLevel, 2);
   Serial.println(".");
   weblogR(r, "Ad ended — volume restored to " + String(r.savedLevel, 2) + ".");
+  return true;
 }
 
 const unsigned long MUTE_GRACE_MS = 3000;  // Vizio: hold the mute this
@@ -476,10 +510,14 @@ void updateMute(Receiver& r, bool adNow, unsigned long now) {
     // the same pod, and unmuting there let the sound pop back on in
     // the middle of the 2nd ad (v0.8.3 bug, Dec 1).
     if (noAdFor >= UNMUTE_GRACE_MS) {
-      r.muteHoldUntilMs = 0;
-      unmuteAd(r);
-      r.userUnmuted = false;
-      r.noAdSinceMs = 0;
+      // (v1.0.1) Only clear the ad state when the unmute really
+      // sent — a failed send keeps mutedByBox set and leaves
+      // noAdSinceMs alone, so the next poll retries at once.
+      if (unmuteAd(r)) {
+        r.muteHoldUntilMs = 0;
+        r.userUnmuted = false;
+        r.noAdSinceMs = 0;
+      }
     }
     return;
   }
@@ -487,10 +525,13 @@ void updateMute(Receiver& r, bool adNow, unsigned long now) {
   // usually starts buffering within a couple of seconds.
   if (r.muteHoldUntilMs == 0) r.muteHoldUntilMs = now + MUTE_GRACE_MS;
   if (now >= r.muteHoldUntilMs) {
-    r.muteHoldUntilMs = 0;
-    unmuteAd(r);
-    r.userUnmuted = false;
-    r.noAdSinceMs = 0;
+    if (unmuteAd(r)) {
+      r.muteHoldUntilMs = 0;
+      r.userUnmuted = false;
+      r.noAdSinceMs = 0;
+    }
+    // (v1.0.1) A failed unmute leaves muteHoldUntilMs set (its
+    // deadline already passed), so the next poll retries at once.
   }
 }
 
@@ -688,10 +729,18 @@ bool castConnect(Receiver& r) {
       // The box dropped this TV while it was muted for an ad — restore it now.
       if (r.mutedByBox) {
         if (r.curMuted) {
-          sendCastTo(r, RECEIVER_ID, NS_RECEIVER, unmuteJson(nextId()));
-          weblogR(r, "Reconnected — restored volume left muted by the drop.");
+          // (v1.0.1) Only clear the flag when the unmute really
+          // sent — a failed send keeps mutedByBox set so the next
+          // poll retries instead of leaving the TV muted.
+          if (sendCastTo(r, RECEIVER_ID, NS_RECEIVER, unmuteJson(nextId()))) {
+            r.mutedByBox = false;
+            weblogR(r, "Reconnected — restored volume left muted by the drop.");
+          } else {
+            weblogR(r, "Reconnected — unmute send FAILED, will retry.");
+          }
+        } else {
+          r.mutedByBox = false;  // TV already unmuted itself
         }
-        r.mutedByBox = false;
       }
       if (VERBOSE) {
         if (r.transportId.length() > 0) {
@@ -825,8 +874,10 @@ void pollMedia(Receiver& r) {
       pat += char(34);
       int at = payload.indexOf(pat);
       r.inBreak = false;
+      r.curBreakClip = "";
       if (at >= 0) {
         String clipNow = extractString(payload.substring(at), "breakClipId");
+        r.curBreakClip = clipNow;  // (v1.0.1) remember the clip — muteAd logs it
         r.inBreak = clipNow.length() > 0;
         if (r.inBreak) r.hasBreak = true;
       }
@@ -1012,7 +1063,7 @@ String agoStr(unsigned long ms) {
 }
 
 void handleRoot() {
-  String html = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10"><title>SkipBox</title><style>body{font-family:sans-serif;margin:16px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}pre{background:#f4f4f4;padding:10px;overflow:auto;font-size:13px}</style></head><body><h1>SkipBox v1.0</h1>)HTML";
+  String html = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10"><title>SkipBox</title><style>body{font-family:sans-serif;margin:16px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}pre{background:#f4f4f4;padding:10px;overflow:auto;font-size:13px}</style></head><body><h1>SkipBox v1.0.1</h1>)HTML";
   html += "<p>WiFi: " + htmlEsc(savedSsid) + " | Uptime " + uptimeStr(millis()) + " | Free heap " + String(ESP.getFreeHeap()) + " bytes | Box IP " + WiFi.localIP().toString() + "</p>";
   html += "<h2>Receivers</h2>";
   if (receiverCount == 0) {
