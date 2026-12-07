@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkipBox — Flash it</title>
+<style>
+  body { font-family: sans-serif; margin: 24px auto; max-width: 640px; padding: 0 16px; line-height: 1.5; }
+  h1 { font-size: 28px; }
+  ol li { margin: 8px 0; }
+  code { background: #f4f4f4; padding: 2px 5px; border-radius: 4px; }
+  .note { background: #fff8e1; border: 1px solid #ffe082; padding: 12px; border-radius: 6px; }
+</style>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js"></script>
+</head>
+<body>
+<h1>SkipBox v1.0 — Flash it</h1>
+<p>SkipBox auto-skips YouTube ads and mutes your TV while ads play. This page
+flashes the firmware onto your board straight from the browser — no Arduino
+IDE, no code, no setup.</p>
+
+<h2>What you need</h2>
+<ul>
+  <li>A <strong>Seeed XIAO ESP32C3</strong> (also fits the ESP32-C3 SuperMini).</li>
+  <li>A USB-C cable (data, not charge-only).</li>
+  <li><strong>Google Chrome</strong> or <strong>Microsoft Edge</strong> on a computer.
+      (Web Serial doesn't work in Firefox, Safari, or on a phone.)</li>
+</ul>
+
+<h2>Flash it</h2>
+<ol>
+  <li>Plug the XIAO into your computer with the USB-C cable.</li>
+  <li>Click the button below, pick the serial port for the XIAO, and let it
+      flash. It takes about a minute. Don't unplug it while it runs.</li>
+  <li>When it says done, unplug the XIAO and plug it into a TV USB port
+      (one that stays powered when the TV is off — most do).</li>
+</ol>
+
+<p><esp-web-install-button manifest="manifest.json"></esp-web-install-button></p>
+
+<p class="note"><strong>If the port doesn't show up:</strong> try another USB-C
+cable (some are charge-only), another USB port, and make sure no other program
+(Arduino IDE, a serial monitor) has the port open.</p>
+
+<h2>After flashing</h2>
+<ol>
+  <li>On first boot the box starts its own WiFi hotspot,
+      <code>SkipBox-Setup</code>. Join it from your phone.</li>
+  <li>Pick your home WiFi from the list, type the password, and the box
+      reboots onto your WiFi.</li>
+  <li>Open <code>http://skipbox.local</code> — tick the TVs you want it to
+      watch (new TVs are watched by default). Mute is on by default per TV;
+      untick a TV's mute box if you don't want it muted during ads.</li>
+  <li>That's it. Play a YouTube video with ads and watch it skip them.</li>
+</ol>
+
+<p>Source, parts list, and build guide:
+<a href="https://github.com/Tsonnn/skipbox">github.com/Tsonnn/skipbox</a>.
+Code is under the PolyForm Noncommercial 1.0.0 license; the guide is under
+CC BY-NC 4.0. Free for personal, noncommercial use.</p>
+</body>
+</html>
