@@ -1,4 +1,4 @@
-// SkipBox v1.0.1 — production release. Auto-skips YouTube ads and mutes
+// SkipBox v1.0.2 — production release. Auto-skips YouTube ads and mutes
 // the TV while ads play. Mute design (Tom, Nov 30): per-TV mute on the
 // status page, on by default; mute when an ad starts, restore the
 // previous volume when it ends; never re-mute after the user unmutes by
@@ -63,6 +63,22 @@
 // false mute can be traced to the exact clip the TV reported. The
 // toggle-off and untick unmute paths are unchanged (user-initiated,
 // best-effort sends, user present to verify).
+// v1.0.2 (Dec 6): the Guest kept unmuting on the 2nd ad of a pod, even
+// on v1.0.1 (Tom, Dec 6, 7:26 PM). The log showed every Guest mute as
+// "(no break clip)" and the box skipping by the BUFFERING rule (21
+// skips) — it was treating the Guest, a real Chromecast, like a Vizio.
+// Cause: hasBreak (this TV has ever reported breakStatus) lives only in
+// RAM, so a reboot — here the v1.0.1 flash — wipes it. Until the Guest
+// reports an ad break again, the box mutes on ANY buffering, including
+// a show loading, then unmutes when the show plays, then mutes again
+// on the next buffer. Fix: hasBreak is now persisted in NVS (key
+// "hasbrk", a "\n"-joined list of TV names, same pattern as "nomute").
+// A TV that once reported a break stays a known Chromecast across
+// reboots, so the box only mutes it on a real breakStatus, never on
+// buffering alone. The buffering mute rule itself is unchanged — it
+// already keys off hasBreak, so persisting the flag is the whole fix.
+// Note: on the first v1.0.2 boot the list is empty, so a Chromecast
+// is learned again on its first ad break after the flash.
 // ---------------------------------------------------------------
 // Phase 1 rev 4's proven watch engine, plus the setup flow Tom
 // approved Nov 30, 2026:
@@ -143,7 +159,7 @@ const unsigned long MDNS_RESYNC_MS     = 300000; // re-scan for receivers
 
 // Firmware version — must match the header line 1 and the status-page
 // <h1>. Stored in NVS ("fwver") so a version change is logged on boot.
-const char* FW_VERSION = "v1.0.1";
+const char* FW_VERSION = "v1.0.2";
 const unsigned long SUMMARY_MS         = 60000; // skip-counter summary
 const unsigned long CONNECT_TIMEOUT_MS = 2500;
 const unsigned long READ_TIMEOUT_MS    = 2500;
@@ -209,6 +225,10 @@ String skippedStr = "";  // "\n"-joined friendly names the user unticked
 String noMuteStr = "";   // "\n"-joined friendly names with mute OFF (v0.8.8 —
 // per-TV mute; a name NOT in the list has mute ON by default). The old
 // global NVS key "mute" is no longer read; it stays in NVS harmlessly.
+String hasBrkStr = "";   // "\n"-joined friendly names that have ever
+// reported breakStatus (real Chromecasts, v1.0.2). A name in this list
+// keeps hasBreak=true across reboots, so the box never again treats a
+// known Chromecast like a Vizio (mute on any buffering) after a flash.
 
 // --- mode: setup portal vs watching ---
 bool setupMode = false;
@@ -322,6 +342,28 @@ void setNoMute(const String& name, bool noMute) {
   }
   noMuteStr = out;
   prefs.putString("nomute", noMuteStr);
+}
+
+// ---------- persisted known-Chromecast list (v1.0.2) ----------
+// Same "\n"-joined list pattern as noMuteStr: a name in hasBrkStr has
+// reported breakStatus before (a real Chromecast). Anything not in the
+// list has never reported a break in this box's memory — most likely a
+// Vizio, so the buffering heuristic applies to it.
+bool isHasBreak(const String& name) {
+  if (hasBrkStr.length() == 0) return false;
+  String hay = "\n" + hasBrkStr + "\n";
+  return hay.indexOf("\n" + name + "\n") >= 0;
+}
+
+// Add one name to the known-Chromecast list and save it. Only ever
+// adds — a TV that once reported a break is a Chromecast for good
+// (a Vizio never reports one). Called the first time a TV's hasBreak
+// flips true, so the flag survives the next reboot.
+void setHasBreak(const String& name) {
+  if (isHasBreak(name)) return;  // already listed — no NVS write
+  if (hasBrkStr.length() > 0) hasBrkStr += "\n";
+  hasBrkStr += name;
+  prefs.putString("hasbrk", hasBrkStr);
 }
 
 // ---------- tiny protobuf helpers (mirror CastVolume.java) ----------
@@ -879,7 +921,10 @@ void pollMedia(Receiver& r) {
         String clipNow = extractString(payload.substring(at), "breakClipId");
         r.curBreakClip = clipNow;  // (v1.0.1) remember the clip — muteAd logs it
         r.inBreak = clipNow.length() > 0;
-        if (r.inBreak) r.hasBreak = true;
+        if (r.inBreak && !r.hasBreak) {
+          r.hasBreak = true;
+          setHasBreak(r.name);  // v1.0.2: remember this Chromecast across reboots
+        }
       }
     }
 
@@ -1042,6 +1087,7 @@ void mdnsRescan() {
     r.ip = ip;
     r.picked = !isSkipped(disp);
     r.muteOn = !isNoMute(disp);  // v0.8.8: per-TV mute, on by default
+    r.hasBreak = isHasBreak(disp);  // v1.0.2: a known Chromecast stays one across reboots
     Serial.print("[SkipBox] Found receiver: ");
     Serial.print(disp);
     Serial.print(" at ");
@@ -1063,7 +1109,7 @@ String agoStr(unsigned long ms) {
 }
 
 void handleRoot() {
-  String html = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10"><title>SkipBox</title><style>body{font-family:sans-serif;margin:16px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}pre{background:#f4f4f4;padding:10px;overflow:auto;font-size:13px}</style></head><body><h1>SkipBox v1.0.1</h1>)HTML";
+  String html = R"HTML(<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="10"><title>SkipBox</title><style>body{font-family:sans-serif;margin:16px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}pre{background:#f4f4f4;padding:10px;overflow:auto;font-size:13px}</style></head><body><h1>SkipBox v1.0.2</h1>)HTML";
   html += "<p>WiFi: " + htmlEsc(savedSsid) + " | Uptime " + uptimeStr(millis()) + " | Free heap " + String(ESP.getFreeHeap()) + " bytes | Box IP " + WiFi.localIP().toString() + "</p>";
   html += "<h2>Receivers</h2>";
   if (receiverCount == 0) {
@@ -1411,6 +1457,7 @@ void setup() {
   prefs.begin("skipbox", false);
   skippedStr = prefs.getString("skipped", "");
   noMuteStr = prefs.getString("nomute", "");  // v0.8.8: per-TV mute (replaces global "mute")
+  hasBrkStr = prefs.getString("hasbrk", "");  // v1.0.2: known Chromecasts (reported breakStatus before)
   savedSsid = prefs.getString("ssid", "");
 
   // v0.8.10: first log line names the firmware version when it changes.
